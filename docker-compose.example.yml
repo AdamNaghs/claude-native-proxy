@@ -1,0 +1,20 @@
+# Two instances, one per Claude subscription. No published ports: LiteLLM reaches them on the
+# compose network as http://claude-native:8000/v1 and http://claude-native-2:8000/v1.
+services:
+  claude-native:
+    build: .
+    image: claude-native-proxy:latest
+    env_file: ./claude-native.env      # API_KEY, CLAUDE_CODE_OAUTH_TOKEN (subscription 1), ...
+    restart: unless-stopped
+    mem_limit: 2g                      # measured ~30 MB per suspended session; 32 pending + 8 active fits
+    tmpfs:
+      - /tmp:size=512m                 # per-session work dirs and transcripts, gone on restart
+
+  claude-native-2:
+    image: claude-native-proxy:latest
+    env_file: ./claude-native-2.env    # same API_KEY, CLAUDE_CODE_OAUTH_TOKEN (subscription 2)
+    restart: unless-stopped
+    mem_limit: 2g
+    tmpfs:
+      - /tmp:size=512m
+    depends_on: [claude-native]        # only so the image is built once
