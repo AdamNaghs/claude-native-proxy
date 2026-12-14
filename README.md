@@ -89,9 +89,11 @@ real `tool_use` blocks, real `tool_result` blocks) and loaded through the SDK's 
 - **Thinking blocks** from earlier turns. Clients never have them, and their signatures can't be
   rebuilt. When a replay ends in tool results, thinking is **off** for that turn, because the API
   requires the signed thinking block of the tool-calling turn.
-- **A short extra user turn.** When a replay ends in tool results, a user message `Continue.` follows
-  them. Claude Code needs a user message to start a turn, and results sent after resume are treated
-  as interrupted.
+- **A short extra user turn.** When a replay ends in tool results, the results go into the
+  transcript and a short user message follows them ("Your tool calls above have completed…
+  Continue from where you left off."). Claude Code needs a user message to start a turn, and
+  results sent after resume are treated as interrupted. On resume, Claude Code also puts a
+  synthetic assistant line ("No response requested.") between the results and that message.
 - **Prompt cache.** The first replayed turn reads the whole history uncached, which uses more
   subscription quota.
 - **Odd tool_call ids.** Ids the Anthropic API would reject (outside `[A-Za-z0-9_-]`) are remapped

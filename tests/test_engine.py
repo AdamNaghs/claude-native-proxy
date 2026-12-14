@@ -165,7 +165,7 @@ async def test_edited_history_discards_and_replays(make_engine):
     assert "".join(x.get("text", "") for x in evs2) == "replayed"
     second = FakeClient.instances[1]
     assert second.opts.thinking_off and second.opts.history[-1]["role"] == "tool"  # results in transcript
-    assert second.queries[0]["message"]["content"] == [{"type": "text", "text": "Continue."}]
+    assert second.queries[0]["message"]["content"] == [{"type": "text", "text": eng.RESUME_PROMPT}]
     await asyncio.sleep(0.05)
     assert FakeClient.instances[0].disconnected
 

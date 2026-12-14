@@ -240,28 +240,63 @@ def history_to_anthropic(history: list[dict[str, Any]]) -> tuple[list[dict[str, 
     return msgs, ids
 
 
+# What the CLI records on a tool_result entry for a pre-approved (allowed_tools) MCP call.
+_PERMISSION = {"decision": "accept", "source": "config", "reasonType": "rule", "ruleSource": "cliArg"}
+
+
 def transcript_entries(msgs: list[dict[str, Any]], session_id: str, cwd: str, model: str,
                        version: str) -> list[dict[str, Any]]:
-    """Anthropic messages -> CLI transcript JSONL entries (the format `resume` loads)."""
-    entries, parent = [], None
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    for m in msgs:
-        u = str(uuid.uuid4())
-        e: dict[str, Any] = {
-            "parentUuid": parent, "isSidechain": False, "type": m["role"], "uuid": u, "timestamp": now,
-            "userType": "external", "entrypoint": "sdk-py", "cwd": cwd, "sessionId": session_id,
-            "version": version,
-        }
-        if m["role"] == "user":
-            e["message"] = {"role": "user", "content": m["content"]}
-        else:
-            has_tool = any(b["type"] == "tool_use" for b in m["content"])
-            e["message"] = {"id": "msg_" + uuid.uuid4().hex[:24], "type": "message", "role": "assistant",
-                            "model": model, "content": m["content"],
-                            "stop_reason": "tool_use" if has_tool else "end_turn", "stop_sequence": None,
-                            "usage": {"input_tokens": 0, "output_tokens": 0}}
+    """Anthropic messages -> CLI transcript JSONL entries (the format `resume` loads).
+
+    Mirrors what the pinned CLI writes for a native exchange (tests/fixtures/cli_tool_transcript.jsonl):
+    one assistant entry per content block, sharing the message id; one user entry per tool_result,
+    pointing back at the entry holding its tool_use. Left out: requestId/requestRef and timing/effort
+    telemetry, which refer to API requests that never happened here. The chain is kept linear; the CLI
+    itself branches parallel results off their own tool_use entries.
+    """
+    entries: list[dict[str, Any]] = []
+    now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    tool_entry: dict[str, str] = {}  # tool_use id -> uuid of the assistant entry holding it
+    prompt_id = str(uuid.uuid4())
+
+    def add(type_: str, message: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        e = {"parentUuid": entries[-1]["uuid"] if entries else None, "isSidechain": False, "type": type_,
+             "message": message, "uuid": str(uuid.uuid4()), "timestamp": now, **extra,
+             "userType": "external", "entrypoint": "sdk-py", "cwd": cwd, "sessionId": session_id,
+             "version": version, "gitBranch": "HEAD"}
         entries.append(e)
-        parent = u
+        return e
+
+    for m in msgs:
+        if m["role"] == "assistant":
+            mid = "msg_" + uuid.uuid4().hex[:24]
+            stop = "tool_use" if any(b["type"] == "tool_use" for b in m["content"]) else "end_turn"
+            for i, b in enumerate(m["content"]):
+                if b["type"] == "tool_use":
+                    b = {**b, "caller": {"type": "direct"}}
+                e = add("assistant", {
+                    "model": model, "id": mid, "type": "message", "role": "assistant", "content": [b],
+                    "container": None, "stop_reason": stop, "stop_sequence": None, "stop_details": None,
+                    "usage": {"input_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                              "output_tokens": 0},
+                    "input_transformations": [], "diagnostics": None, "context_management": None,
+                }, apiBlockIndex=i, requestedModel=model, madeBy="model")
+                if b["type"] == "tool_use":
+                    tool_entry[b["id"]] = e["uuid"]
+            continue
+        for b in m["content"]:
+            if b["type"] != "tool_result":
+                continue
+            out = [{"type": "text", "text": b["content"]}] if isinstance(b["content"], str) else b["content"]
+            add("user", {"role": "user", "content": [
+                {"tool_use_id": b["tool_use_id"], "type": "tool_result", "content": out}]},
+                promptId=prompt_id, toolUseResult=out, mcpCallNotReadOnly="no_hint",
+                sourceToolAssistantUUID=tool_entry.get(b["tool_use_id"]), toolResultScreened=False,
+                permissionDecision=dict(_PERMISSION))
+        rest = [b for b in m["content"] if b["type"] != "tool_result"]
+        if rest:
+            prompt_id = str(uuid.uuid4())
+            add("user", {"role": "user", "content": rest}, promptId=prompt_id)
     return entries
 
 

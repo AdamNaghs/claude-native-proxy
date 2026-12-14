@@ -21,6 +21,10 @@ from .config import Settings
 log = logging.getLogger("proxy")
 
 RESULT_CACHE_SECONDS = 300  # how long a finished turn can be re-attached by a retried request
+# Starts the turn after a replay that ends in tool results. On resume the CLI answers a trailing user
+# entry with a synthetic "No response requested.", so a bare "Continue." made models re-run the tool
+# about 1 time in 6; this wording measured 16/16 (Haiku and Sonnet).
+RESUME_PROMPT = "Your tool calls above have completed and their results are shown. Continue from where you left off."
 SWEEP_SECONDS = 30
 MAX_RESULT_CHARS = 2_000_000  # keep tool results inline; the model has no Read tool to open spilled files
 
@@ -571,7 +575,7 @@ class Engine:
                 # Replay ending in tool results: the results must be in the transcript (sent after resume,
                 # the CLI marks the call interrupted), and a turn needs a user message to start it.
                 transcript = history + tail if tail_is_tools else history
-                blocks = [{"type": "text", "text": "Continue."}] if tail_is_tools else tail_blocks
+                blocks = [{"type": "text", "text": RESUME_PROMPT}] if tail_is_tools else tail_blocks
                 sess.client = self.make_client(build_options(sess, st, transcript, tail_is_tools))
                 await sess.client.connect()
                 sess.msgs = sess.client.receive_messages().__aiter__()

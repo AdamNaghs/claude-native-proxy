@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -73,12 +74,58 @@ def test_history_to_anthropic_tool_roundtrip():
     assert tr[1]["tool_use_id"] == remapped and tr[1]["content"] == "B"
 
 
-def test_transcript_entries_chain():
-    msgs = [{"role": "user", "content": [{"type": "text", "text": "q"}]},
-            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "x", "input": {}}]}]
-    es = c.transcript_entries(msgs, "sid", "/tmp/w", "claude-x", "2.1")
-    assert es[0]["parentUuid"] is None and es[1]["parentUuid"] == es[0]["uuid"]
-    assert es[1]["message"]["stop_reason"] == "tool_use" and es[1]["sessionId"] == "sid"
+# Captured from the pinned CLI (2.1.346): a native turn with two parallel MCP tool calls and their results.
+# Only user/assistant entries kept; cwd scrubbed. Its first assistant entry's parent was an attachment.
+CLI_FIXTURE = Path(__file__).parent / "fixtures" / "cli_tool_transcript.jsonl"
+# Written by the CLI but left out by transcript_entries: they refer to API requests that never happened.
+CLI_TELEMETRY = {"requestId", "requestRef", "toolInputStreamMs", "promptCacheRequested", "effort", "perTurnEffort",
+                 "attributionMcpServer", "attributionMcpTool"}
+
+
+def _first_block(e):
+    return e["message"]["content"][0]["type"]
+
+
+def test_transcript_ending_in_tool_result_has_cli_shape():
+    cli = [json.loads(line) for line in CLI_FIXTURE.read_text(encoding="utf-8").splitlines()]
+    cli_use = next(e for e in cli if e["type"] == "assistant" and _first_block(e) == "tool_use")
+    cli_result = next(e for e in cli if e["type"] == "user" and _first_block(e) == "tool_result")
+
+    msgs = [{"role": "user", "content": [{"type": "text", "text": "run both"}]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "Running."},
+                {"type": "tool_use", "id": "toolu_1", "name": "mcp__client__terminal", "input": {"command": "uptime"}},
+                {"type": "tool_use", "id": "toolu_2", "name": "mcp__client__terminal", "input": {"command": "whoami"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "up 3 days"},
+                                         {"type": "tool_result", "tool_use_id": "toolu_2", "content": "demo-user"}]}]
+    es = c.transcript_entries(msgs, "sid", "/tmp/w", "claude-x", "2.1.346")
+    assert [(e["type"], _first_block(e)) for e in es] == [
+        ("user", "text"), ("assistant", "text"), ("assistant", "tool_use"), ("assistant", "tool_use"),
+        ("user", "tool_result"), ("user", "tool_result")]
+
+    # every field the CLI writes on these entries, minus request telemetry; same message and block fields
+    for ours, theirs in [(es[2], cli_use), (es[4], cli_result)]:
+        assert set(ours) == set(theirs) - CLI_TELEMETRY
+        assert set(ours["message"]) == set(theirs["message"])
+        assert set(ours["message"]["content"][0]) == set(theirs["message"]["content"][0])
+    for k in ("permissionDecision", "mcpCallNotReadOnly", "toolResultScreened", "isSidechain", "userType"):
+        assert es[4][k] == cli_result[k]
+    assert es[2]["message"]["content"][0]["caller"] == cli_use["message"]["content"][0]["caller"]
+    assert es[2]["madeBy"] == cli_use["madeBy"] and es[2]["requestedModel"] == "claude-x"
+
+    # one entry per assistant block, sharing the message id
+    assert len({e["message"]["id"] for e in es[1:4]}) == 1 and [e["apiBlockIndex"] for e in es[1:4]] == [0, 1, 2]
+    assert all(e["message"]["stop_reason"] == "tool_use" for e in es[1:4])
+    # results: list-of-blocks content, mirrored in toolUseResult, linked to their tool_use entry, same prompt
+    for res, use in [(es[4], es[2]), (es[5], es[3])]:
+        block = res["message"]["content"][0]
+        assert block["tool_use_id"] == use["message"]["content"][0]["id"]
+        assert block["content"] == res["toolUseResult"] and block["content"][0]["type"] == "text"
+        assert res["sourceToolAssistantUUID"] == use["uuid"] and res["promptId"] == es[0]["promptId"]
+    assert es[4]["toolUseResult"] == cli_result["toolUseResult"]  # "up 3 days", same as the capture
+    # linear chain
+    assert es[0]["parentUuid"] is None
+    assert all(b["parentUuid"] == a["uuid"] for a, b in zip(es, es[1:]))
 
 
 def test_canon_ignores_whitespace_and_arg_order():
