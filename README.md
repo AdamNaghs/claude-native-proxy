@@ -1,17 +1,25 @@
 # claude-native-proxy
 
-An OpenAI-compatible `/v1/chat/completions` endpoint that serves a Claude subscription through the
-Claude Agent SDK (which runs the real Claude Code CLI), with **native** tool calling.
+An OpenAI-compatible `/v1/chat/completions` server that serves your Claude subscription (Pro/Max)
+through the [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-python), with
+**native** tool calling.
 
-It replaces `ttlequals0/claude-code-openai-wrapper` behind LiteLLM.
+Any OpenAI-compatible client can use it: agent frameworks, chat UIs, or a router such as
+[LiteLLM](https://github.com/BerriAI/litellm). Authentication goes through the real Claude Code CLI
+that the SDK bundles. Your OAuth token is never used for direct API calls.
 
-## How it differs from the text-based wrapper
+> Intended for personal use with your own subscription. Make sure your usage complies with
+> Anthropic's terms for Claude subscriptions.
 
-The old wrapper put tool definitions in the system prompt, asked the model to write a fenced
-```` ```tool_calls ```` JSON block, and parsed that text. When the JSON was slightly malformed, the
-block reached the client as reply text with `finish_reason: "stop"` and the tool never ran.
+## Why native tool calling matters
 
-Here, nothing is parsed from text:
+Many OpenAI-compatible wrappers around Claude Code implement function calling in text: they put
+tool definitions in the system prompt, ask the model to write tool calls as JSON in a fenced block,
+and parse that text. When the model writes slightly malformed JSON (easy to do with a long shell
+command full of quotes and pipes), the parse fails. The block then reaches the client as plain reply
+text with `finish_reason: "stop"`, and the tool never runs.
+
+This proxy parses nothing from text:
 
 - Each client tool is registered with the Agent SDK as an in-process MCP tool (`McpSdkServerConfig`
   backed by an `mcp` `Server`), using the client's JSON schema as is. Claude calls it through native
@@ -23,8 +31,37 @@ Here, nothing is parsed from text:
   as with the OpenAI API.
 - All built-in Claude Code tools are disabled (`tools=[]`, `permission_mode="dontAsk"`, a deny-all
   `can_use_tool` backstop, no settings/CLAUDE.md/MCP config loaded, tool search off). The model has no
-  way to touch the container filesystem. `@path` mentions in client text are not expanded
+  way to touch the host or container filesystem. `@path` mentions in client text are not expanded
   (`verbatim_prompts`).
+
+## Quick start
+
+### Docker (recommended)
+
+```bash
+claude setup-token                                  # on any machine with Claude Code; prints a long-lived token
+cp claude-native.env.example claude-native.env      # set API_KEY and CLAUDE_CODE_OAUTH_TOKEN
+docker build -t claude-native-proxy .
+docker run -d --name claude-native --env-file claude-native.env -p 8000:8000 claude-native-proxy
+```
+
+```bash
+curl http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
+  -d '{"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+### Without Docker
+
+```bash
+pip install .
+API_KEY=change-me python -m app.main
+```
+
+If `CLAUDE_CODE_OAUTH_TOKEN` is not set, the bundled CLI uses the machine's existing `claude auth
+login`.
+
+## How it works
 
 ### Suspend and resume
 
@@ -34,14 +71,14 @@ request ends with `role: "tool"` messages for exactly those ids, and the rest of
 what the session has seen, the results are handed to the waiting handlers. Claude's continuation then
 streams back in the new HTTP response, and it may contain more tool calls.
 
-The CLI runs parallel tool calls one at a time (verified live), so results that arrive before their
-handler is called are held until it is.
+The CLI runs parallel tool calls one at a time, so results that arrive before their handler is called
+are held until it is.
 
 ### Replay (no matching pending session)
 
 When there is no pending session to resume, the proxy starts a fresh session and replays the
-history. This covers: plain multi-turn chat, a container restart, an expired or evicted session,
-failover from the other instance, and history the client compacted or edited.
+history. This covers: plain multi-turn chat, a restart, an expired or evicted session, a request
+routed to a different instance, and history the client compacted or edited.
 
 The OpenAI history is converted into a Claude Code transcript (user text and images, assistant text,
 real `tool_use` blocks, real `tool_result` blocks) and loaded through the SDK's `SessionStore` +
@@ -73,12 +110,12 @@ which includes replay cases.
 
 Each turn's output goes to an append-only event log. HTTP responses read that log, and a client
 disconnecting doesn't cancel the turn. A request identical to a turn that is still running, or that
-finished without a client receiving all of it, attaches to the same log. This covers Hermes' "stream,
-then retry without streaming" and LiteLLM retries: they get the same continuation, never a second
-resume.
+finished without a client receiving all of it, attaches to the same log. This covers clients that
+stream first and retry without streaming on error, and retries by a router in front of the proxy:
+they get the same continuation, never a second resume.
 
 Once a turn was fully delivered, an identical request is treated as a regenerate and replays fresh,
-so LibreChat's regenerate button works. The comparison ignores `stream` and sampling parameters.
+so chat UIs' regenerate buttons work. The comparison ignores `stream` and sampling parameters.
 Finished logs are kept for 5 minutes.
 
 ### Errors and status codes
@@ -100,8 +137,9 @@ An error after streaming has started is sent as an SSE `{"error": ...}` event fo
 
 ## Endpoints
 
-- `POST /v1/chat/completions`: streaming (SSE) and non-streaming. `temperature`, `top_p` and the
-  like are accepted and ignored.
+- `POST /v1/chat/completions`: streaming (SSE) and non-streaming. Images in `image_url` parts (data or
+  http(s) URLs) are passed as native image blocks. `temperature`, `top_p` and the like are accepted
+  and ignored.
 - `GET /v1/models`
 - `GET /health`: no auth, no upstream call.
 - `GET /v1/usage`: last observed quota windows (status, utilization, reset time), taken from Claude
@@ -125,40 +163,39 @@ Everything except `/health` requires `Authorization: Bearer $API_KEY`.
 | `MAX_CONCURRENT_REQUESTS` | `8` | turns generating at once |
 | `LOG_LEVEL` | `INFO` | |
 
+The server runs a single uvicorn worker, because the session registry lives in process memory. To
+scale, run more instances (see below) rather than more workers. Each session gets its own temp
+directory (and, with token auth, its own Claude config directory), deleted when the session ends.
+
 ### Memory
 
-Every open session is one Claude Code process. Measured in the Debian image: **~30 MB private memory
+Every open session is one Claude Code process. Measured in the Docker image: **~30 MB private memory
 per suspended session**. That was the same with ~61k tokens of context. The ~120 MB CLI binary image
-is shared between processes. With 12 sessions pending, the container peaked at 429 MB.
+is shared between processes.
 
-At `MAX_PENDING_SESSIONS=32` plus 8 active turns, an instance stays well under its 2 GB `mem_limit`,
-so two instances fit comfortably on a 16 GB LXC shared with other services.
+With the defaults (32 pending + 8 active), an instance stays well under a 2 GB memory limit. Lower
+`MAX_PENDING_SESSIONS` on small hosts.
 
-## Setup
+## Multiple subscriptions and failover
 
-1. On any machine with Claude Code, run `claude setup-token` once per subscription.
-2. Create `claude-native.env` and `claude-native-2.env` from `claude-native.env.example`, with the
-   same `API_KEY` and each subscription's token.
-3. Add the two services from `docker-compose.example.yml` to the stack. No ports are published;
-   LiteLLM reaches them over the compose network.
-4. `docker compose up -d --build claude-native claude-native-2`
+Run one instance per subscription, each with its own `CLAUDE_CODE_OAUTH_TOKEN`.
+`docker-compose.example.yml` shows two instances on a compose network with no published ports.
 
-The image runs a single uvicorn worker, because the session registry lives in process memory. Each
-session gets its own temp directory (and, with token auth, its own Claude config directory), deleted
-when the session ends.
+Because quota exhaustion returns a real `429` with `Retry-After`, a router can fail over to the next
+instance. A tool-result request that lands on an instance that never saw the conversation takes the
+replay path there and works normally.
 
-## LiteLLM config change
+### Using with LiteLLM
 
-Only `api_base` changes. Point the existing entries at the new containers:
+Point a `custom_openai/` model at each instance and use your usual priority/fallback settings:
 
 ```yaml
 model_list:
   - model_name: claude-opus
     litellm_params:
       model: custom_openai/claude-opus-5-5
-      api_base: http://claude-native:8000/v1      # was the old wrapper container
+      api_base: http://claude-native:8000/v1
       api_key: os.environ/CLAUDE_NATIVE_API_KEY
-    model_info: {priority: 1}   # keep your existing priority/order settings
   - model_name: claude-opus
     litellm_params:
       model: custom_openai/claude-opus-5-5
@@ -166,21 +203,21 @@ model_list:
       api_key: os.environ/CLAUDE_NATIVE_API_KEY
 ```
 
-Failover works because quota exhaustion returns a real `429` with `Retry-After`. A tool-result request
-that fails over to the other instance takes the replay path there.
+LiteLLM bridges its Responses API to `/v1/chat/completions`, which is all this server implements.
+When migrating from another OpenAI-compatible Claude wrapper, usually only `api_base` changes.
 
 ## Tests
 
 ```bash
 pip install -e ".[test]"
 pytest                      # unit tests: conversion, tool mapping, SSE, engine/registry with a fake CLI, HTTP
-python scripts/integration_test.py --base-url http://claude-native:8000/v1 --api-key "$API_KEY" --model claude-opus-5-5
-python scripts/stress_resume.py http://claude-native:8000/v1 "$API_KEY" 16   # 16 concurrent suspend/resume cycles
+python scripts/integration_test.py --base-url http://localhost:8000/v1 --api-key "$API_KEY" --model claude-sonnet-5-5
+python scripts/stress_resume.py http://localhost:8000/v1 "$API_KEY" 16   # 16 concurrent suspend/resume cycles
 ```
 
-The integration test covers:
-- a two-step `terminal` exchange (streaming and non-streaming), ending in the long khal command with
-  `"timeout": 60`
+The integration test runs against a live instance and uses your subscription quota. It covers:
+- a two-step `terminal` tool exchange (streaming and non-streaming), ending in a long shell command
+  with quotes, pipes and `"timeout": 60`
 - two parallel tool calls in one turn
 - a streaming request aborted mid-way and retried without streaming
 - replay of history from another instance

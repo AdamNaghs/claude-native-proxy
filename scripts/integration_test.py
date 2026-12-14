@@ -136,13 +136,13 @@ def parallel(c: Client, stream: bool) -> None:
             "In ONE response, call the terminal tool twice in parallel: `uptime` and `whoami`."}]
     r = c.chat(msgs, stream=stream)
     if assert_tool_turn(r, label, n=2):
-        r2 = c.chat(followup(msgs, r, [" 18:00 up 3 days", "adam"]), stream=stream)
+        r2 = c.chat(followup(msgs, r, [" 18:00 up 3 days", "demo-user"]), stream=stream)
         check(r2["status"] == 200 and r2["finish"] == "stop", f"{label}: continuation after both results")
-        check("adam" in r2["content"].lower(), f"{label}: continuation used the results")
+        check("demo-user" in r2["content"].lower(), f"{label}: continuation used the results")
 
 
 def retry_idempotency(c: Client) -> None:
-    print("\n[stream aborted mid-way, retried non-streaming (Hermes behaviour)]")
+    print("\n[stream aborted mid-way, retried non-streaming]")
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "Run `hostname` with the terminal tool."}]
     r1 = c.chat(msgs)
     if not assert_tool_turn(r1, "retry step1"):

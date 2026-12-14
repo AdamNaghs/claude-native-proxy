@@ -4,7 +4,7 @@ services:
   claude-native:
     build: .
     image: claude-native-proxy:latest
-    env_file: ./claude-native.env      # API_KEY, CLAUDE_CODE_OAUTH_TOKEN (subscription 1), ...
+    env_file: ./claude-native.env      # API_KEY, CLAUDE_CODE_OAUTH_TOKEN (subscription 1)
     restart: unless-stopped
     mem_limit: 2g                      # measured ~30 MB per suspended session; 32 pending + 8 active fits
     tmpfs:
