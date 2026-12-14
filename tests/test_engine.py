@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from claude_agent_sdk import (AssistantMessage, RateLimitEvent, RateLimitInfo, ResultMessage, StreamEvent,
-                              TextBlock, ToolResultBlock, ToolUseBlock, UserMessage)
+                              TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock, UserMessage)
 
 from app import engine as eng
 from app.config import Settings
@@ -71,6 +71,12 @@ class FakeClient:
                 return
             await self.q.put(se({"type": "message_start", "message": {"id": "msg1", "usage": {"input_tokens": 7}}}))
             if kind == "text":
+                if len(step) > 2:  # ("text", answer, thinking): a summarized thinking block streams first
+                    await self.q.put(se({"type": "content_block_start", "content_block": {"type": "thinking"}}))
+                    await self.q.put(se({"type": "content_block_delta",
+                                         "delta": {"type": "thinking_delta", "thinking": step[2]}}))
+                    await self.q.put(AssistantMessage(content=[ThinkingBlock(step[2], "sig")], model="m",
+                                                      message_id="msg1"))
                 await self.q.put(se({"type": "content_block_start", "content_block": {"type": "text"}}))
                 await self.q.put(se({"type": "content_block_delta", "delta": {"type": "text_delta", "text": step[1]}}))
                 await self.q.put(AssistantMessage(content=[TextBlock(step[1])], model="m", message_id="msg1"))
@@ -276,3 +282,26 @@ async def test_broken_flag_forces_replay(make_engine):
     msgs = [user, assistant_from(evs), {"role": "tool", "tool_call_id": "toolu_a", "content": "out"}]
     evs2 = await finished(await e.submit(req(msgs), "r2"))
     assert "".join(x.get("text", "") for x in evs2) == "fresh" and len(FakeClient.instances) == 2
+
+
+async def test_thinking_streams_once_as_reasoning_and_effort_reaches_session(make_engine):
+    e = make_engine([[("text", "Rainy.", "Paris weather?")]])
+    r = {**req([{"role": "user", "content": "hi"}], tools=()), "reasoning_effort": "high"}
+    evs = await finished(await e.submit(r, "r"))
+    assert [(x["type"], x.get("text")) for x in evs[:2]] == [("reasoning", "Paris weather?"), ("text", "Rainy.")]
+    assert sum(x["type"] == "reasoning" for x in evs) == 1  # not repeated from the AssistantMessage
+    assert FakeClient.instances[0].session.effort == "high"
+
+
+@pytest.mark.parametrize("effort,thinking_off,want_thinking,want_effort", [
+    (None, False, {"type": "adaptive", "display": "summarized"}, None),
+    ("high", False, {"type": "adaptive", "display": "summarized"}, "high"),
+    ("none", False, {"type": "disabled"}, None),
+    ("low", True, {"type": "disabled"}, "low")])
+async def test_build_options_thinking_and_effort(effort, thinking_off, want_thinking, want_effort):
+    s = eng.Session("m", "sys", [], "fp", effort)
+    try:
+        o = eng.build_options(s, Settings(), [], thinking_off)
+        assert o.thinking == want_thinking and o.effort == want_effort
+    finally:
+        await s.close()

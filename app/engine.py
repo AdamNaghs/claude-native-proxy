@@ -20,6 +20,11 @@ from .config import Settings
 
 log = logging.getLogger("proxy")
 
+# One empty working directory for every session. The CLI describes it to the model in an environment block,
+# so a fixed path keeps that block identical across sessions (stable cache prefix, no random temp names).
+# The model has no file tools, so sharing it exposes nothing.
+WORKDIR = Path(tempfile.gettempdir()) / "cnp-work"
+WORKDIR.mkdir(exist_ok=True)
 RESULT_CACHE_SECONDS = 300  # how long a finished turn can be re-attached by a retried request
 # Starts the turn after a replay that ends in tool results. On resume the CLI answers a trailing user
 # entry with a synthetic "No response requested.", so a bare "Continue." made models re-run the tool
@@ -140,11 +145,12 @@ class _Waiter:
 class Session:
     """One ClaudeSDKClient (one CLI process) plus the tool calls it is waiting on."""
 
-    def __init__(self, model: str, system: str, tools: list[dict[str, Any]], tools_fp: str):
+    def __init__(self, model: str, system: str, tools: list[dict[str, Any]], tools_fp: str,
+                 effort: str | None = None):
         self.id = str(uuid.uuid4())
         self.model, self.system, self.tools, self.tools_fp = model, system, tools, tools_fp
+        self.effort = effort  # cv.reasoning_effort(): SDK effort level, "none", or None for the CLI default
         self.dir = Path(tempfile.mkdtemp(prefix="cnp-"))
-        (self.dir / "work").mkdir()
         self.client: Any = None
         self.msgs: AsyncIterator[Any] | None = None
         self.state = "new"  # new | running | suspended | closed
@@ -247,7 +253,7 @@ def build_options(session: Session, settings: Settings, history: list[dict[str, 
         can_use_tool=deny_all,  # backstop: anything not pre-approved is refused
         include_partial_messages=True,
         verbatim_prompts=True,
-        cwd=str(session.dir / "work"),
+        cwd=str(WORKDIR),
         env={
             "ENABLE_TOOL_SEARCH": "false",
             "MCP_TOOL_TIMEOUT": str((settings.pending_ttl + 120) * 1000),
@@ -255,6 +261,7 @@ def build_options(session: Session, settings: Settings, history: list[dict[str, 
             "DISABLE_TELEMETRY": "1",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
             "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+            "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
         },
         stderr=lambda line: log.debug("cli stderr", extra={"session": session.id, "line": line}),
     )
@@ -266,9 +273,13 @@ def build_options(session: Session, settings: Settings, history: list[dict[str, 
         opts["mcp_servers"] = {cv.MCP_SERVER: McpSdkServerConfig(
             type="sdk", name=cv.MCP_SERVER, instance=build_mcp_server(session))}
         opts["allowed_tools"] = [cv.sdk_tool_name(t["name"]) for t in session.tools]
-    if thinking_off:
-        # Replayed tool turns can't carry the signed thinking block the API requires.
+    if thinking_off or session.effort == "none":
+        # thinking_off: replayed tool turns can't carry the signed thinking block the API requires.
         opts["thinking"] = {"type": "disabled"}
+    else:
+        opts["thinking"] = {"type": "adaptive", "display": "summarized"}  # summaries stream as reasoning_content
+    if session.effort and session.effort != "none":
+        opts["effort"] = session.effort
     if history:
         msgs, _ = cv.history_to_anthropic(history)
         entries = cv.transcript_entries(msgs, session.id, opts["cwd"], session.model, __cli_version__)
@@ -296,7 +307,7 @@ class TurnRunner:
         self.stream_tool_starts = 0
         self.stream_stop_reason: str | None = None
         self.message_stopped = False
-        self.streamed_text_ids: set[str] = set()
+        self.streamed_ids: set[str] = set()  # messages whose text/thinking already arrived as stream deltas
         self.cur_msg_id: str | None = None
         self.usage: dict[str, Any] = {}
         self.text: list[str] = []
@@ -305,6 +316,10 @@ class TurnRunner:
         if t:
             self.text.append(t)
             await self.log.add({"type": "text", "text": t})
+
+    async def emit_reasoning(self, t: str) -> None:
+        if t:
+            await self.log.add({"type": "reasoning", "text": t})
 
     async def fail(self, err: cv.ProxyError) -> None:
         await self.log.add({"type": "error", "status": err.status, "message": err.message,
@@ -358,7 +373,7 @@ class TurnRunner:
     async def handle(self, msg: Any) -> bool:
         """Process one SDK message. True when the turn is over."""
         from claude_agent_sdk import (AssistantMessage, RateLimitEvent, ResultMessage, StreamEvent,
-                                      TextBlock, ToolResultBlock, ToolUseBlock, UserMessage)
+                                      TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock, UserMessage)
         if isinstance(msg, UserMessage) and self.resumed_ids and not self.log.events:
             for b in msg.content if isinstance(msg.content, list) else []:
                 if isinstance(b, ToolResultBlock) and b.tool_use_id in self.resumed_ids and b.is_error \
@@ -381,8 +396,12 @@ class TurnRunner:
             for b in msg.content:
                 if isinstance(b, ToolUseBlock):
                     self.tool_blocks.append(b)
-                elif isinstance(b, TextBlock) and msg.message_id not in self.streamed_text_ids:
-                    await self.emit_text(b.text)  # only if partial events didn't already stream it
+                elif msg.message_id in self.streamed_ids:
+                    continue  # partial events already streamed it
+                elif isinstance(b, TextBlock):
+                    await self.emit_text(b.text)
+                elif isinstance(b, ThinkingBlock):
+                    await self.emit_reasoning(b.thinking)
         elif isinstance(msg, ResultMessage):
             if msg.is_error:
                 text = msg.result or "; ".join(msg.errors or []) or msg.subtype
@@ -408,10 +427,12 @@ class TurnRunner:
                 self.stream_tool_starts += 1
         elif et == "content_block_delta":
             d = ev.get("delta") or {}
+            if d.get("type") in ("text_delta", "thinking_delta") and self.cur_msg_id:
+                self.streamed_ids.add(self.cur_msg_id)
             if d.get("type") == "text_delta":
-                if self.cur_msg_id:
-                    self.streamed_text_ids.add(self.cur_msg_id)
                 await self.emit_text(d.get("text", ""))
+            elif d.get("type") == "thinking_delta":
+                await self.emit_reasoning(d.get("thinking", ""))
         elif et == "message_delta":
             self.stream_stop_reason = (ev.get("delta") or {}).get("stop_reason")
             self.usage.update(ev.get("usage") or {})
@@ -528,6 +549,7 @@ class Engine:
                                 "model_not_found")
         system, msgs = cv.split_system(req.get("messages"))
         tools = cv.parse_tools(req.get("tools"))
+        effort = cv.reasoning_effort(req)
         if req.get("tool_choice") == "none":
             tools = []
         history, tail = cv.split_tail(msgs)
@@ -566,9 +588,9 @@ class Engine:
         self.turns[fp] = (out, time.monotonic() + RESULT_CACHE_SECONDS)
 
         def new_session() -> tuple[Session, Callable[[], Awaitable[None]]]:
-            sess = Session(model, system, tools, tools_fp)
+            sess = Session(model, system, tools, tools_fp, effort)
             sess.history_canon = history_canon + [cv.canon_message(m) for m in tail]
-            log.info("session start", extra={**ctx, "session": sess.id, "replay": bool(history)})
+            log.info("session start", extra={**ctx, "session": sess.id, "replay": bool(history), "effort": effort})
 
             async def start_new() -> None:
                 sess.state = "running"

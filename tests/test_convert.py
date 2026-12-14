@@ -150,12 +150,48 @@ def test_sse_and_body_formatting():
     assert chunks[0]["choices"][0]["delta"] == {"content": "Checking.", "role": "assistant"}
     assert chunks[2]["choices"][0]["delta"]["tool_calls"][0]["index"] == 1
     assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
-    assert chunks[-1]["usage"] == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    assert chunks[-1]["usage"]["prompt_tokens"] == 10 and chunks[-1]["usage"]["total_tokens"] == 15
     body = c.completion_body(events, "id1", "m", 1)
     msg = body["choices"][0]["message"]
     assert body["choices"][0]["finish_reason"] == "tool_calls"
     assert json.loads(msg["tool_calls"][0]["function"]["arguments"])["timeout"] == 60
     assert msg["content"] == "Checking."
+
+
+def test_usage_reports_cache_and_thinking_tokens():
+    u = c.usage_of({"input_tokens": 2, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 100,
+                    "output_tokens": 50, "output_tokens_details": {"thinking_tokens": 30}})
+    assert u["prompt_tokens"] == 1002 and u["total_tokens"] == 1052
+    assert u["prompt_tokens_details"] == {"cached_tokens": 900}
+    assert u["cache_read_input_tokens"] == 900 and u["cache_creation_input_tokens"] == 100
+    assert u["completion_tokens_details"] == {"reasoning_tokens": 30}
+
+
+@pytest.mark.parametrize("req,want", [
+    ({}, None), ({"reasoning_effort": "high"}, "high"), ({"reasoning_effort": "MINIMAL"}, "none"),
+    ({"reasoning_effort": "none"}, "none"), ({"reasoning": {"effort": "xhigh"}}, "xhigh"),
+    ({"reasoning_effort": "max"}, "max"), ({"output_config": {"effort": "low"}}, "low"),
+    ({"thinking": {"type": "disabled"}}, "none"), ({"thinking": {"type": "enabled", "budget_tokens": 4096}}, "high"),
+    ({"thinking": {"type": "enabled", "budget_tokens": 1024}}, "low"), ({"thinking": {"type": "adaptive"}}, None),
+    ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, "high")])
+def test_reasoning_effort_mapping(req, want):
+    assert c.reasoning_effort(req) == want
+
+
+def test_reasoning_effort_rejects_unknown():
+    with pytest.raises(c.ProxyError) as e:
+        c.reasoning_effort({"reasoning_effort": "turbo"})
+    assert e.value.status == 400
+
+
+def test_reasoning_streams_as_reasoning_content():
+    events = [{"type": "reasoning", "text": "Thinking about Paris."}, {"type": "text", "text": "Rainy."},
+              {"type": "done", "finish_reason": "stop", "usage": {"input_tokens": 1, "output_tokens": 1}}]
+    chunks = [json.loads(s[6:]) for s in c.sse_events(events, "i", "m", 1)[:-1]]
+    assert chunks[0]["choices"][0]["delta"] == {"reasoning_content": "Thinking about Paris.", "role": "assistant"}
+    assert chunks[1]["choices"][0]["delta"] == {"content": "Rainy."}
+    msg = c.completion_body(events, "i", "m", 1)["choices"][0]["message"]
+    assert msg["content"] == "Rainy." and msg["reasoning_content"] == "Thinking about Paris."
 
 
 def test_error_event_sse():

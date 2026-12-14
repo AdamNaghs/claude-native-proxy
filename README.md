@@ -8,8 +8,9 @@ Any OpenAI-compatible client can use it: agent frameworks, chat UIs, or a router
 [LiteLLM](https://github.com/BerriAI/litellm). Authentication goes through the real Claude Code CLI
 that the SDK bundles. Your OAuth token is never used for direct API calls.
 
-> Intended for personal use with your own subscription. Make sure your usage complies with
-> Anthropic's terms for Claude subscriptions.
+> Built for single-user personal use: you, your own Claude subscription(s), and your own clients.
+> That keeps it within Anthropic's terms, which limit subscriptions to individual use. Don't share
+> access, expose it to other people, or offer it as a service. Usage limits apply as normal.
 
 ## Why native tool calling matters
 
@@ -94,8 +95,9 @@ real `tool_use` blocks, real `tool_result` blocks) and loaded through the SDK's 
   Continue from where you left off."). Claude Code needs a user message to start a turn, and
   results sent after resume are treated as interrupted. On resume, Claude Code also puts a
   synthetic assistant line ("No response requested.") between the results and that message.
-- **Prompt cache.** The first replayed turn reads the whole history uncached, which uses more
-  subscription quota.
+- **Nothing on the prompt cache, in practice.** Claude Code sets its own cache breakpoints, and a
+  replayed history matches what was cached before: a second fresh-session replay of a ~28k-token
+  conversation read 27,270 tokens from cache. Only the first time a history is seen is it written.
 - **Odd tool_call ids.** Ids the Anthropic API would reject (outside `[A-Za-z0-9_-]`) are remapped
   inside the transcript. The client never sees the remapped ids.
 - **Leading assistant messages.** A history that starts with an assistant message (a greeting) gets a
@@ -149,6 +151,39 @@ An error after streaming has started is sent as an SSE `{"error": ...}` event fo
 
 Everything except `/health` requires `Authorization: Bearer $API_KEY`.
 
+### Thinking, effort and usage
+
+- **Effort / thinking level.** Any of these sets Claude Code's effort for the turn:
+  `reasoning_effort` (OpenAI), `reasoning.effort` (OpenRouter style), `output_config.effort`, or an
+  Anthropic `thinking` object (what LiteLLM forwards from `/v1/messages`). Levels: `low`, `medium`,
+  `high`, `xhigh`, `max`. `none`, `minimal` or `thinking: {"type": "disabled"}` turn thinking off.
+  A `thinking.budget_tokens` value maps to a level: ≤1024 low, ≤2048 medium, ≤16384 high, more is
+  max. Without any of these, Claude Code's default applies. Unknown levels get a 400.
+- **Thinking text.** Thinking is adaptive with summaries, streamed as `reasoning_content` deltas (and
+  `message.reasoning_content` when not streaming). LiteLLM turns these into thinking blocks on
+  `/v1/messages`. Clients that don't know the field ignore it.
+- **Usage.** `prompt_tokens` includes cached tokens, as in OpenAI's format. The cache split is in
+  `prompt_tokens_details.cached_tokens`, `cache_read_input_tokens` and
+  `cache_creation_input_tokens`, and thinking tokens are in `completion_tokens_details.reasoning_tokens`.
+- **Not forwarded:** a client's `cache_control` marks and `anthropic-beta` headers. Claude Code sets
+  its own breakpoints and betas, and caching works without them (see the replay notes).
+
+### What Claude Code adds to the request
+
+The request Claude sees is built by Claude Code, and it adds a few things to yours:
+
+- A first system block, "You are a Claude agent, built on Anthropic's Claude Agent SDK.", followed by
+  your system prompt. This identifies the SDK client and isn't removable without misreporting the
+  client.
+- Context reminders: an environment block (working directory, OS, shell), the model name and date,
+  and the signed-in account's email. The working directory is a fixed empty folder (`<tmp>/cnp-work`)
+  so this block is identical across sessions. The total-tokens reminder is turned off.
+- Your tool names are prefixed `mcp__client__` on the wire (MCP naming); the prefix is removed in
+  responses.
+
+No other tools or instructions are added: Claude Code's built-in tools, CLAUDE.md files, memory and
+settings files are all off.
+
 ## Configuration
 
 | Variable | Default | |
@@ -167,7 +202,8 @@ Everything except `/health` requires `Authorization: Bearer $API_KEY`.
 
 The server runs a single uvicorn worker, because the session registry lives in process memory. To
 scale, run more instances (see below) rather than more workers. Each session gets its own temp
-directory (and, with token auth, its own Claude config directory), deleted when the session ends.
+directory for its system prompt (and, with token auth, its own Claude config directory), deleted
+when the session ends. All sessions share one empty working directory.
 
 ### Memory
 
@@ -198,12 +234,17 @@ model_list:
       model: custom_openai/claude-opus-5-5
       api_base: http://claude-native:8000/v1
       api_key: os.environ/CLAUDE_NATIVE_API_KEY
+      allowed_openai_params: ["reasoning_effort", "thinking"]
   - model_name: claude-opus
     litellm_params:
       model: custom_openai/claude-opus-5-5
       api_base: http://claude-native-2:8000/v1
       api_key: os.environ/CLAUDE_NATIVE_API_KEY
+      allowed_openai_params: ["reasoning_effort", "thinking"]
 ```
+
+`allowed_openai_params` is needed for thinking levels: without it LiteLLM rejects `reasoning_effort`
+(and `thinking` from `/v1/messages`) for `custom_openai` models.
 
 LiteLLM bridges its Responses API to `/v1/chat/completions`, which is all this server implements.
 When migrating from another OpenAI-compatible Claude wrapper, usually only `api_base` changes.

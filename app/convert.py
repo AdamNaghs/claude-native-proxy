@@ -187,6 +187,35 @@ def canon_message(m: dict[str, Any]) -> list[Any]:
     return [role, _canon_blocks(m.get("content")), calls]
 
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def reasoning_effort(req: dict[str, Any]) -> str | None:
+    """Requested thinking level -> an SDK effort level, "none" (thinking off) or None (Claude Code's default).
+
+    Reads OpenAI `reasoning_effort`, OpenRouter-style `reasoning.effort`, Anthropic `output_config.effort`,
+    and Anthropic `thinking` (what LiteLLM forwards from /v1/messages): "disabled" -> off, `budget_tokens`
+    -> a level."""
+    def field(name: str, key: str) -> Any:
+        d = req.get(name)
+        return d.get(key) if isinstance(d, dict) else None
+    v = req.get("reasoning_effort") or field("reasoning", "effort") or field("output_config", "effort")
+    if v is None:
+        if field("thinking", "type") == "disabled":
+            return "none"
+        budget = field("thinking", "budget_tokens")
+        if isinstance(budget, int):
+            # shortcut: budget buckets, chosen so LiteLLM's own effort->budget defaults (1024/2048/4096) round-trip.
+            return "low" if budget <= 1024 else "medium" if budget <= 2048 else "high" if budget <= 16384 else "max"
+        return None
+    v = str(v).lower()
+    if v in ("none", "minimal"):
+        return "none"
+    if v in EFFORTS:
+        return v
+    raise bad_request(f"unsupported reasoning_effort {v!r}; use none, minimal, {', '.join(EFFORTS)}")
+
+
 def fingerprint(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -306,17 +335,25 @@ def new_completion_id() -> str:
     return "chatcmpl-" + uuid.uuid4().hex
 
 
-def usage_of(u: dict[str, Any] | None) -> dict[str, int] | None:
+def usage_of(u: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Anthropic usage -> OpenAI usage. Cache counts go in prompt_tokens_details.cached_tokens (OpenAI) and
+    the Anthropic-named fields, which LiteLLM carries through to /v1/messages."""
     if not u:
         return None
-    prompt = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) + \
-        (u.get("cache_creation_input_tokens") or 0)
+    read, write = u.get("cache_read_input_tokens") or 0, u.get("cache_creation_input_tokens") or 0
+    prompt = (u.get("input_tokens") or 0) + read + write
     comp = u.get("output_tokens") or 0
-    return {"prompt_tokens": prompt, "completion_tokens": comp, "total_tokens": prompt + comp}
+    out: dict[str, Any] = {"prompt_tokens": prompt, "completion_tokens": comp, "total_tokens": prompt + comp,
+                           "prompt_tokens_details": {"cached_tokens": read},
+                           "cache_read_input_tokens": read, "cache_creation_input_tokens": write}
+    thinking = (u.get("output_tokens_details") or {}).get("thinking_tokens")
+    if thinking:
+        out["completion_tokens_details"] = {"reasoning_tokens": thinking}
+    return out
 
 
 def sse_chunk(cid: str, model: str, created: int, delta: dict[str, Any], finish: str | None = None,
-              usage: dict[str, int] | None = None) -> str:
+              usage: dict[str, Any] | None = None) -> str:
     body: dict[str, Any] = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
     if usage is not None:
@@ -325,11 +362,12 @@ def sse_chunk(cid: str, model: str, created: int, delta: dict[str, Any], finish:
 
 
 def sse_events(events: list[dict[str, Any]], cid: str, model: str, created: int, start: int = 0) -> list[str]:
-    """Engine events -> SSE strings. Events: text / tool_call / done / error. `start` = index of events[0]."""
+    """Engine events -> SSE strings. Events: reasoning / text / tool_call / done / error.
+    `start` = index of events[0]."""
     out = []
     for i, ev in enumerate(events, start):
-        if ev["type"] == "text":
-            delta: dict[str, Any] = {"content": ev["text"]}
+        if ev["type"] in ("text", "reasoning"):
+            delta: dict[str, Any] = {"content" if ev["type"] == "text" else "reasoning_content": ev["text"]}
             if i == 0:
                 delta["role"] = "assistant"
             out.append(sse_chunk(cid, model, created, delta))
@@ -355,6 +393,9 @@ def completion_body(events: list[dict[str, Any]], cid: str, model: str, created:
              for e in events if e["type"] == "tool_call"]
     done = next((e for e in events if e["type"] == "done"), {"finish_reason": "stop"})
     msg: dict[str, Any] = {"role": "assistant", "content": text or None}
+    reasoning = "".join(e["text"] for e in events if e["type"] == "reasoning")
+    if reasoning:
+        msg["reasoning_content"] = reasoning
     if calls:
         msg["tool_calls"] = calls
     body = {"id": cid, "object": "chat.completion", "created": created, "model": model,
