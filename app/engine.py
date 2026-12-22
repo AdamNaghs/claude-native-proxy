@@ -28,8 +28,11 @@ WORKDIR.mkdir(exist_ok=True)
 RESULT_CACHE_SECONDS = 300  # how long a finished turn can be re-attached by a retried request
 # Starts the turn after a replay that ends in tool results. On resume the CLI answers a trailing user
 # entry with a synthetic "No response requested.", so a bare "Continue." made models re-run the tool
-# about 1 time in 6; this wording measured 16/16 (Haiku and Sonnet).
-RESUME_PROMPT = "Your tool calls above have completed and their results are shown. Continue from where you left off."
+# about 1 time in 6; this wording measured 16/16 (Haiku and Sonnet). Without the middle sentence Haiku
+# commented on that line ("My previous reply didn't include this…") in 3 of 24 replays.
+RESUME_PROMPT = ("Your tool calls above have completed and their results are shown. The \"No response requested.\" "
+                 "line after them was added automatically when this conversation was restored; you didn't write it, "
+                 "so don't mention it. Continue from where you left off.")
 SWEEP_SECONDS = 30
 MAX_RESULT_CHARS = 2_000_000  # keep tool results inline; the model has no Read tool to open spilled files
 
@@ -213,20 +216,16 @@ class Session:
 
 # ---------------- SDK wiring ----------------
 
+def mcp_carries(b: dict[str, Any]) -> bool:
+    """An MCP tool result holds text and inline images only; URL images and PDFs need the replay path."""
+    return b["type"] == "text" or (b["type"] == "image" and b["source"]["type"] == "base64")
+
+
 def mcp_content(blocks: list[dict[str, Any]]) -> list[Any]:
-    """Client tool-result blocks -> MCP result content (text and inline images)."""
+    """Client tool-result blocks (all mcp_carries) -> MCP result content."""
     from mcp.types import ImageContent, TextContent
-    out: list[Any] = []
-    for b in blocks:
-        src = b.get("source") or {}
-        if b["type"] == "text":
-            out.append(TextContent(type="text", text=b["text"]))
-        elif b["type"] == "image" and src.get("type") == "base64":
-            out.append(ImageContent(type="image", data=src["data"], mime_type=src["media_type"]))
-        else:
-            # shortcut: MCP results carry text and inline images only, so URL images and PDFs in a tool result are
-            #   named, not shown, until the next replay. Upgrade: send them as a queued user message instead.
-            out.append(TextContent(type="text", text=f"[{b['type']} not shown: {src.get('url') or src.get('media_type')}]"))
+    out = [TextContent(type="text", text=b["text"]) if b["type"] == "text" else
+           ImageContent(type="image", data=b["source"]["data"], mime_type=b["source"]["media_type"]) for b in blocks]
     return out or [TextContent(type="text", text="(empty)")]
 
 
@@ -668,6 +667,8 @@ class Engine:
             return "tool server connection lost"
         if set(results) != set(s.pending):
             return "tool results do not match the pending tool calls"
+        if not all(mcp_carries(b) for blocks in results.values() for b in blocks):
+            return "a tool result has a URL image or PDF, which only replay can show"
         if model != s.model:
             return "model changed"
         if system != s.system:

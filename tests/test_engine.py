@@ -198,12 +198,22 @@ async def test_replay_of_tool_results_plus_user_message(make_engine):
 
 def test_mcp_content_carries_text_and_inline_images():
     out = eng.mcp_content([{"type": "text", "text": "a"},
-                           {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
-                           {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}}])
+                           {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}])
     assert [o.model_dump(by_alias=True, exclude_none=True) for o in out] == [
-        {"type": "text", "text": "a"}, {"type": "image", "data": "AAAA", "mimeType": "image/png"},
-        {"type": "text", "text": "[image not shown: https://x/y.png]"}]
+        {"type": "text", "text": "a"}, {"type": "image", "data": "AAAA", "mimeType": "image/png"}]
     assert eng.mcp_content([])[0].text == "(empty)"
+
+
+async def test_tool_result_with_url_image_replays(make_engine):
+    # an MCP result can't hold a URL image (or a PDF), so the replay path shows it instead
+    e = make_engine([[("tools", [("toolu_a", {"command": "x"})])], [("text", "seen")]])
+    user = {"role": "user", "content": "go"}
+    evs = await finished(await e.submit(req([user]), "r1"))
+    tool = {"role": "tool", "tool_call_id": "toolu_a",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/shot.png"}}]}
+    evs2 = await finished(await e.submit(req([user, assistant_from(evs), tool]), "r2"))
+    assert "".join(x.get("text", "") for x in evs2) == "seen"
+    assert len(FakeClient.instances) == 2 and FakeClient.instances[1].opts.history[-1] == tool
 
 
 async def test_edited_history_discards_and_replays(make_engine):

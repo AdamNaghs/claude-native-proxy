@@ -76,7 +76,8 @@ The CLI runs parallel tool calls one at a time, so results that arrive before th
 are held until it is.
 
 Tool results can carry images (`image_url` parts in a `role: "tool"` message); they reach Claude as
-images. Some clients add a user message right after the tool results: LibreChat puts a loaded skill's
+images. A resumed tool call can return only text and inline (`data:` URL) images, so a tool result
+with a URL image or a PDF takes the replay path instead. Some clients add a user message right after the tool results: LibreChat puts a loaded skill's
 text there, Pi puts tool-result images and messages typed mid-turn there. That still resumes the
 session: the message is queued into the running turn before the results go back, and Claude Code
 delivers it the way it delivers a message typed mid-turn ("The user sent a new message while you were
@@ -101,7 +102,8 @@ real `tool_use` blocks, real `tool_result` blocks) and loaded through the SDK's 
   transcript and a short user message follows them ("Your tool calls above have completed…
   Continue from where you left off."). Claude Code needs a user message to start a turn, and
   results sent after resume are treated as interrupted. On resume, Claude Code also puts a
-  synthetic assistant line ("No response requested.") between the results and that message.
+  synthetic assistant line ("No response requested.") between the results and that message, so
+  the message tells Claude that line was inserted automatically and not to mention it.
 - **Nothing on the prompt cache, in practice.** Claude Code sets its own cache breakpoints, and a
   replayed history matches what was cached before: a second fresh-session replay of a ~28k-token
   conversation read 27,270 tokens from cache. Only the first time a history is seen is it written.
@@ -109,8 +111,6 @@ real `tool_use` blocks, real `tool_result` blocks) and loaded through the SDK's 
   inside the transcript. The client never sees the remapped ids.
 - **Leading assistant messages.** A history that starts with an assistant message (a greeting) gets a
   stub `(conversation start)` user message in front.
-- **URL images and PDFs inside tool results** are shown to Claude only on replay. While resuming, the
-  tool result can carry only text and inline (data: URL) images, so these are named instead.
 - **Malformed history arguments.** Tool-call arguments in the history that aren't valid JSON are
   replayed as `{"_raw": "<original string>"}`.
 
