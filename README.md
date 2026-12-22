@@ -77,7 +77,10 @@ are held until it is.
 
 Tool results can carry images (`image_url` parts in a `role: "tool"` message); they reach Claude as
 images. A resumed tool call can return only text and inline (`data:` URL) images, so a tool result
-with a URL image or a PDF takes the replay path instead. Some clients add a user message right after the tool results: LibreChat puts a loaded skill's
+with a URL image or a PDF takes the replay path instead. So does a single tool result over 500,000
+characters of text: Claude Code's ceiling for an inline tool result. Above it, Claude Code saves the
+result to a file, and the model has no tool to read that file. Replay puts the result straight into
+the transcript. Some clients add a user message right after the tool results: LibreChat puts a loaded skill's
 text there, Pi puts tool-result images and messages typed mid-turn there. That still resumes the
 session: the message is queued into the running turn before the results go back, and Claude Code
 delivers it the way it delivers a message typed mid-turn ("The user sent a new message while you were

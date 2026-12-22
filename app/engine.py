@@ -34,7 +34,11 @@ RESUME_PROMPT = ("Your tool calls above have completed and their results are sho
                  "line after them was added automatically when this conversation was restored; you didn't write it, "
                  "so don't mention it. Continue from where you left off.")
 SWEEP_SECONDS = 30
-MAX_RESULT_CHARS = 2_000_000  # keep tool results inline; the model has no Read tool to open spilled files
+# The CLI's hard ceiling for an inline MCP result; above it the result is saved to a file the model (no Read
+# tool) can't open, so larger results take the replay path, which inlines them.
+MAX_RESULT_CHARS = 500_000
+# One CLI stdout JSON line; the SDK default (1 MiB) is exceeded by the echo of an escape-heavy tool result.
+MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
 
 # ---------------- event log ----------------
@@ -270,6 +274,7 @@ def build_options(session: Session, settings: Settings, history: list[dict[str, 
         can_use_tool=deny_all,  # backstop: anything not pre-approved is refused
         include_partial_messages=True,
         verbatim_prompts=True,
+        max_buffer_size=MAX_MESSAGE_BYTES,
         cwd=str(WORKDIR),
         env={
             "ENABLE_TOOL_SEARCH": "false",
@@ -660,7 +665,7 @@ class Engine:
         return out
 
     def _mismatch(self, s: Session, model: str, system: str, tools_fp: str, history_canon: list[Any],
-                  results: dict[str, str]) -> str | None:
+                  results: dict[str, list[dict[str, Any]]]) -> str | None:
         if s.state != "suspended":
             return f"session is {s.state}"
         if s.broken:
@@ -669,6 +674,9 @@ class Engine:
             return "tool results do not match the pending tool calls"
         if not all(mcp_carries(b) for blocks in results.values() for b in blocks):
             return "a tool result has a URL image or PDF, which only replay can show"
+        if any(sum(len(b["text"]) for b in blocks if b["type"] == "text") > MAX_RESULT_CHARS
+               for blocks in results.values()):
+            return "a tool result is too large to pass inline"
         if model != s.model:
             return "model changed"
         if system != s.system:

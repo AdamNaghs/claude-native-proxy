@@ -216,6 +216,17 @@ async def test_tool_result_with_url_image_replays(make_engine):
     assert len(FakeClient.instances) == 2 and FakeClient.instances[1].opts.history[-1] == tool
 
 
+async def test_tool_result_over_the_cli_ceiling_replays(make_engine):
+    # the CLI would spill it to a file the model can't read; replay inlines it
+    e = make_engine([[("tools", [("toolu_a", {"command": "x"})])], [("text", "seen")]])
+    user = {"role": "user", "content": "go"}
+    evs = await finished(await e.submit(req([user]), "r1"))
+    tool = {"role": "tool", "tool_call_id": "toolu_a", "content": "x" * (eng.MAX_RESULT_CHARS + 1)}
+    evs2 = await finished(await e.submit(req([user, assistant_from(evs), tool]), "r2"))
+    assert "".join(x.get("text", "") for x in evs2) == "seen"
+    assert len(FakeClient.instances) == 2 and FakeClient.instances[1].opts.history[-1] == tool
+
+
 async def test_edited_history_discards_and_replays(make_engine):
     e = make_engine([[("tools", [("toolu_a", {"command": "x"})])], [("text", "replayed")]])
     user = {"role": "user", "content": "go"}
@@ -359,5 +370,6 @@ async def test_build_options_thinking_and_effort(effort, thinking_off, want_thin
         o = eng.build_options(s, Settings(), [], thinking_off)
         assert o.thinking == want_thinking and o.effort == want_effort
         assert o.env.get("CLAUDE_CODE_EFFORT_LEVEL") == want_effort
+        assert o.max_buffer_size >= 32 * 1024 * 1024  # 1 MiB default broke on a ~450K-char escape-heavy result
     finally:
         await s.close()
