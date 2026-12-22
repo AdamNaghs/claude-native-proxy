@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 import uuid
@@ -14,6 +15,7 @@ TOOL_PREFIX = f"mcp__{MCP_SERVER}__"
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
 _DATA_URL = re.compile(r"^data:([\w/+.-]+);base64,(.*)$", re.S)
 _TOOL_ID_OK = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+log = logging.getLogger("proxy")
 
 
 class ProxyError(Exception):
@@ -44,8 +46,13 @@ def parse_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """OpenAI `tools` -> [{name, description, input_schema}] with a schema the CLI accepts."""
     out, seen = [], set()
     for t in tools or []:
-        if t.get("type") != "function" or not isinstance(t.get("function"), dict):
-            raise bad_request("only tools of type 'function' are supported")
+        if t.get("type") != "function":
+            # e.g. LibreChat's provider web search ({"type": "web_search"}). Dropped on purpose: Claude must
+            # never run server-side tools such as Anthropic's web search; client-run tools still work.
+            log.warning("dropped non-function tool", extra={"tool_type": t.get("type")})
+            continue
+        if not isinstance(t.get("function"), dict):
+            raise bad_request("tool of type 'function' is missing its 'function' object")
         fn = t["function"]
         name = fn.get("name")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
@@ -62,12 +69,29 @@ def parse_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
 
 # ---------- content ----------
 
+def _pdf_block(data: str, title: Any = None) -> dict[str, Any]:
+    b: dict[str, Any] = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+    if isinstance(title, str) and title:
+        b["title"] = title
+    return b
+
+
+def _file_block(part: dict[str, Any]) -> dict[str, Any]:
+    """OpenAI `file` part ({"file": {"file_data", "filename"}}) or Responses `input_file` -> PDF document."""
+    f = part.get("file") if part.get("type") == "file" else part
+    f = f if isinstance(f, dict) else {}
+    m = _DATA_URL.match(f.get("file_data") or "")
+    if not m or m.group(1).lower() != "application/pdf":
+        raise bad_request("file parts must carry a PDF as a data: URL in file_data (file_id is not supported)")
+    return _pdf_block(m.group(2), f.get("filename"))
+
+
 def _image_block(url: str) -> dict[str, Any]:
     m = _DATA_URL.match(url)
     if m:
         mime = m.group(1).lower()
         if mime == "application/pdf":
-            raise bad_request("PDF/file content is not supported; send extracted text instead")
+            return _pdf_block(m.group(2))
         if mime not in IMAGE_TYPES:
             raise bad_request(f"unsupported image type {mime}; use jpeg, png, gif or webp")
         return {"type": "image", "source": {"type": "base64", "media_type": mime, "data": m.group(2)}}
@@ -77,7 +101,7 @@ def _image_block(url: str) -> dict[str, Any]:
 
 
 def content_blocks(content: Any) -> list[dict[str, Any]]:
-    """OpenAI message content -> Anthropic content blocks (text/image)."""
+    """OpenAI message content -> Anthropic content blocks (text/image/PDF document)."""
     if content is None:
         return []
     if isinstance(content, str):
@@ -93,8 +117,8 @@ def content_blocks(content: Any) -> list[dict[str, Any]]:
         elif ptype == "image_url":
             iu = part.get("image_url")
             blocks.append(_image_block(iu.get("url", "") if isinstance(iu, dict) else str(iu or "")))
-        elif ptype in ("file", "input_file", "document"):
-            raise bad_request("PDF/file content is not supported; send extracted text instead")
+        elif ptype in ("file", "input_file"):
+            blocks.append(_file_block(part))
         else:
             raise bad_request(f"unsupported content part type: {ptype!r}")
     return blocks
@@ -125,11 +149,15 @@ def split_system(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, An
 
 
 def split_tail(msgs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """(history, tail): tail is the trailing run of tool messages, else the last user message."""
-    i = len(msgs)
+    """(history, tail): tail is the trailing run of tool messages plus any user messages after them (clients
+    put loaded skill text, tool-result images and mid-turn steering there), else the last user message."""
+    j = len(msgs)
+    while j > 0 and msgs[j - 1]["role"] == "user":
+        j -= 1
+    i = j
     while i > 0 and msgs[i - 1]["role"] == "tool":
         i -= 1
-    if i < len(msgs):
+    if i < j:
         if i == 0 or msgs[i - 1]["role"] != "assistant" or not msgs[i - 1].get("tool_calls"):
             raise bad_request("tool messages must follow an assistant message with tool_calls")
         return msgs[:i], msgs[i:]
@@ -154,14 +182,14 @@ def tool_calls_of(m: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def tool_results(tail: list[dict[str, Any]]) -> dict[str, str]:
-    """Trailing tool messages -> {tool_call_id: output text}."""
+def tool_results(tail: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Trailing tool messages -> {tool_call_id: content blocks (text, images)}."""
     out = {}
     for m in tail:
         if m["role"] == "tool":
             if not m.get("tool_call_id"):
                 raise bad_request("tool message missing tool_call_id")
-            out[m["tool_call_id"]] = text_of(m.get("content"))
+            out[m["tool_call_id"]] = content_blocks(m.get("content"))
     return out
 
 
@@ -182,7 +210,7 @@ def _canon_blocks(content: Any) -> list[Any]:
 def canon_message(m: dict[str, Any]) -> list[Any]:
     role = m["role"]
     if role == "tool":
-        return ["tool", m.get("tool_call_id"), " ".join(text_of(m.get("content")).split())]
+        return ["tool", m.get("tool_call_id"), _canon_blocks(m.get("content"))]
     calls = [[c["id"], c["name"], json.dumps(c["input"], sort_keys=True)] for c in tool_calls_of(m)]
     return [role, _canon_blocks(m.get("content")), calls]
 
@@ -253,7 +281,7 @@ def history_to_anthropic(history: list[dict[str, Any]]) -> tuple[list[dict[str, 
             push("user", content_blocks(m.get("content")))
         elif m["role"] == "tool":
             push("user", [{"type": "tool_result", "tool_use_id": _safe_tool_id(m.get("tool_call_id") or "", ids),
-                           "content": text_of(m.get("content")) or "(empty)"}])
+                           "content": content_blocks(m.get("content")) or "(empty)"}])
         else:
             blocks = [b for b in content_blocks(m.get("content")) if b["type"] == "text"]
             blocks += [{"type": "tool_use", "id": _safe_tool_id(c["id"], ids), "name": sdk_tool_name(c["name"]),
@@ -344,7 +372,7 @@ def usage_of(u: dict[str, Any] | None) -> dict[str, Any] | None:
     prompt = (u.get("input_tokens") or 0) + read + write
     comp = u.get("output_tokens") or 0
     out: dict[str, Any] = {"prompt_tokens": prompt, "completion_tokens": comp, "total_tokens": prompt + comp,
-                           "prompt_tokens_details": {"cached_tokens": read},
+                           "prompt_tokens_details": {"cached_tokens": read, "cache_write_tokens": write},
                            "cache_read_input_tokens": read, "cache_creation_input_tokens": write}
     thinking = (u.get("output_tokens_details") or {}).get("thinking_tokens")
     if thinking:

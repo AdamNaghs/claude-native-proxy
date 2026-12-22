@@ -75,6 +75,13 @@ streams back in the new HTTP response, and it may contain more tool calls.
 The CLI runs parallel tool calls one at a time, so results that arrive before their handler is called
 are held until it is.
 
+Tool results can carry images (`image_url` parts in a `role: "tool"` message); they reach Claude as
+images. Some clients add a user message right after the tool results: LibreChat puts a loaded skill's
+text there, Pi puts tool-result images and messages typed mid-turn there. That still resumes the
+session: the message is queued into the running turn before the results go back, and Claude Code
+delivers it the way it delivers a message typed mid-turn ("The user sent a new message while you were
+working: …"), images included.
+
 ### Replay (no matching pending session)
 
 When there is no pending session to resume, the proxy starts a fresh session and replays the
@@ -102,7 +109,8 @@ real `tool_use` blocks, real `tool_result` blocks) and loaded through the SDK's 
   inside the transcript. The client never sees the remapped ids.
 - **Leading assistant messages.** A history that starts with an assistant message (a greeting) gets a
   stub `(conversation start)` user message in front.
-- **Non-text tool results.** Tool message content is replayed as text only.
+- **URL images and PDFs inside tool results** are shown to Claude only on replay. While resuming, the
+  tool result can carry only text and inline (data: URL) images, so these are named instead.
 - **Malformed history arguments.** Tool-call arguments in the history that aren't valid JSON are
   replayed as `{"_raw": "<original string>"}`.
 
@@ -131,7 +139,7 @@ real status codes:
 |---|---|
 | Subscription quota exhausted | `429`, `Retry-After` = seconds until the real reset (capped at 3600), body names the window and the reset time |
 | Auth failure | `401` |
-| Bad request, or file/PDF content | `400` (files: "send extracted text instead"), returned immediately |
+| Bad request (including a file part that isn't a PDF `data:` URL) | `400`, returned immediately |
 | Unknown model | `404` |
 | Request or idle timeout | `504` |
 | Too many concurrent requests | `503` + `Retry-After` |
@@ -142,8 +150,12 @@ An error after streaming has started is sent as an SSE `{"error": ...}` event fo
 ## Endpoints
 
 - `POST /v1/chat/completions`: streaming (SSE) and non-streaming. Images in `image_url` parts (data or
-  http(s) URLs) are passed as native image blocks. `temperature`, `top_p` and the like are accepted
-  and ignored.
+  http(s) URLs) are passed as native image blocks, and PDFs (`file` / `input_file` parts with a
+  `data:application/pdf` URL in `file_data`) as native document blocks. `file_id` references aren't
+  supported. Tools other than `type: "function"` (such as LibreChat's provider web-search switch,
+  `{"type": "web_search"}`) are dropped and logged, so Claude never runs a server-side tool like
+  Anthropic's web search; search tools the client runs itself work normally. `temperature`, `top_p`
+  and the like are accepted and ignored.
 - `GET /v1/models`
 - `GET /health`: no auth, no upstream call.
 - `GET /v1/usage`: last observed quota windows (status, utilization, reset time), taken from Claude
@@ -165,8 +177,8 @@ Everything except `/health` requires `Authorization: Bearer $API_KEY`.
   `message.reasoning_content` when not streaming). LiteLLM turns these into thinking blocks on
   `/v1/messages`. Clients that don't know the field ignore it.
 - **Usage.** `prompt_tokens` includes cached tokens, as in OpenAI's format. The cache split is in
-  `prompt_tokens_details.cached_tokens`, `cache_read_input_tokens` and
-  `cache_creation_input_tokens`, and thinking tokens are in `completion_tokens_details.reasoning_tokens`.
+  `prompt_tokens_details.cached_tokens` / `cache_write_tokens`, and in `cache_read_input_tokens` /
+  `cache_creation_input_tokens`. Thinking tokens are in `completion_tokens_details.reasoning_tokens`.
 - **Not forwarded:** a client's `cache_control` marks and `anthropic-beta` headers. Claude Code sets
   its own breakpoints and betas, and caching works without them (see the replay notes).
 
@@ -251,6 +263,68 @@ model_list:
 LiteLLM bridges its Responses API to `/v1/chat/completions`, which is all this server implements.
 When migrating from another OpenAI-compatible Claude wrapper, usually only `api_base` changes.
 
+## Client setup
+
+Hermes, LibreChat, Pi and Pi Roam run their own skills, plugins and MCP servers on the client side.
+Claude sees each skill as text plus ordinary function tools, and the client runs those tools on your
+machine. So skills and plugins work through this proxy as they do with any other provider. Claude
+Code's own skills and built-in tools stay off in the proxy on purpose: they would act on the
+container's empty working folder, not your files, and give Claude a second set of tools to choose
+from.
+
+To use skills you wrote for Claude Code, point the client at the folder they're in (for example
+`~/.claude/skills`). These clients read the same `SKILL.md` format.
+
+The same numbers apply to every client: the models run with a **1,000,000-token** context window and
+up to **128,000** output tokens. Thinking levels go through as `reasoning_effort` (`low` to `max`).
+
+### Hermes Agent
+
+Add the LiteLLM endpoint as a custom OpenAI-compatible provider, then set these in Hermes' config:
+- **Context length:** 1,000,000. Hermes guesses from the model id, and an alias without the version
+  in it (`claude-opus`) is guessed at 200K.
+- **Vision:** mark the models as supporting vision. Otherwise Hermes describes images with another
+  model instead of sending them.
+- **Pricing:** leave it unset. With pricing known, Hermes sends cache keep-alive requests, and each
+  one would be a full Claude Code run.
+- **Skills:** nothing to change. To include Claude Code skills, add their folder to
+  `skills.external_dirs`.
+
+Hermes' `cache_control` marks are accepted and ignored; Claude Code places its own.
+
+### LibreChat
+
+Add the LiteLLM endpoint under `endpoints.custom` with the real model ids:
+- Don't set `defaultParamsEndpoint: anthropic`: it switches LibreChat to Anthropic-style requests.
+- Thinking shows up as reasoning, read from `reasoning_content`.
+- Set the token config's context to 1,000,000 so summarization starts at the right point.
+- Uploaded PDFs work. Images returned by MCP tools are sent to a custom endpoint only when you allow
+  image types for it in `fileConfig`.
+- Web search: use LibreChat's own Web Search or an MCP search server. Its provider web-search
+  switch sends a non-function tool, which this proxy drops.
+- Skills, MCP servers and agent tools need nothing extra. Skill scripts need LibreChat's Code
+  Interpreter, as with any provider.
+
+### Pi and Pi Roam
+
+Add a provider to Pi's `models.json` (Pi Roam: Settings → Model provider → Compatible endpoint) that
+uses the Chat Completions API:
+
+```json
+{"providers": {"claude-proxy": {
+  "baseUrl": "http://litellm:4000/v1", "api": "openai-completions", "apiKey": "<your LiteLLM key>",
+  "compat": {"supportsStore": false},
+  "models": [{"id": "claude-sonnet-5-6", "reasoning": true, "input": ["text", "image"],
+              "contextWindow": 1000000, "maxTokens": 128000,
+              "thinkingLevelMap": {"xhigh": "xhigh", "max": "max"}}]}}}
+```
+
+- Don't add `promptCache` to these models. Pi then keeps the cache warm by re-sending the last
+  request, and each of those would be a full Claude Code run.
+- Pi's mid-turn messages and tool-result images arrive in the running turn (see Suspend and resume).
+- Skills: add `~/.claude/skills` to Pi's `skills` setting to include Claude Code skills; Pi Roam reads
+  `~/.agents/skills`.
+
 ## Tests
 
 ```bash
@@ -267,7 +341,7 @@ The integration test runs against a live instance and uses your subscription quo
 - a streaming request aborted mid-way and retried without streaming
 - replay of history from another instance
 - a 40 KB system prompt
-- PDF rejection, plus the auth, models and usage endpoints
+- a PDF upload, a rejected `file_id` part, plus the auth, models and usage endpoints
 
 ## Logs
 

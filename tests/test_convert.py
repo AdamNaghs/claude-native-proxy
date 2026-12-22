@@ -25,17 +25,32 @@ def test_parse_tools_fills_schema_and_rejects_bad():
         c.parse_tools([{"type": "function", "function": {"name": "bad name"}}])
     with pytest.raises(c.ProxyError):
         c.parse_tools([{"type": "function", "function": {"name": "a"}}] * 2)
+    with pytest.raises(c.ProxyError):
+        c.parse_tools([{"type": "function"}])
 
 
-def test_content_blocks_images_and_files():
-    blocks = c.content_blocks([{"type": "text", "text": "hi"},
-                               {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}])
+def test_parse_tools_drops_non_function_tools():
+    # LibreChat's provider web search: dropped so Claude never searches through Anthropic's servers
+    tools = c.parse_tools([{"type": "web_search"}, {"type": "function", "function": {"name": "t"}}])
+    assert [t["name"] for t in tools] == ["t"]
+
+
+def test_content_blocks_images_and_pdfs():
+    pdf = {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}
+    blocks = c.content_blocks([
+        {"type": "text", "text": "hi"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"}},
+        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBE"},
+        {"type": "image_url", "image_url": {"url": "data:application/pdf;base64,JVBE"}}])
     assert blocks[1] == {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
-    for bad in ([{"type": "file", "file": {}}],
-                [{"type": "image_url", "image_url": {"url": "data:application/pdf;base64,AAAA"}}]):
+    assert blocks[2] == {"type": "document", "source": pdf, "title": "a.pdf"}
+    assert blocks[3] == blocks[4] == {"type": "document", "source": pdf}
+    for bad in ([{"type": "file", "file": {"file_id": "file-123"}}],
+                [{"type": "file", "file": {"file_data": "data:text/plain;base64,aGk="}}]):
         with pytest.raises(c.ProxyError) as e:
             c.content_blocks(bad)
-        assert e.value.status == 400 and "extracted text" in e.value.message
+        assert e.value.status == 400 and "PDF" in e.value.message
 
 
 def test_split_system_and_tail():
@@ -47,6 +62,13 @@ def test_split_system_and_tail():
     hist, tail = c.split_tail([{"role": "user", "content": "q"}, asst,
                                {"role": "tool", "tool_call_id": "call_1", "content": "out"}])
     assert hist[-1] is asst and tail[0]["role"] == "tool"
+    # a user message after the results (skill text, tool images, steering) stays in the tail
+    msgs = [{"role": "user", "content": "q"}, asst, {"role": "tool", "tool_call_id": "call_1", "content": "out"},
+            {"role": "user", "content": "skill body"}, {"role": "user", "content": "and this"}]
+    hist, tail = c.split_tail(msgs)
+    assert hist == msgs[:2] and tail == msgs[2:]
+    hist, tail = c.split_tail([{"role": "user", "content": "a"}, {"role": "user", "content": "b"}])
+    assert tail == [{"role": "user", "content": "b"}]
     with pytest.raises(c.ProxyError):
         c.split_tail([{"role": "user", "content": "q"}, {"role": "tool", "tool_call_id": "x", "content": ""}])
 
@@ -71,7 +93,23 @@ def test_history_to_anthropic_tool_roundtrip():
     assert remapped.startswith("toolu_")
     tr = msgs[4]["content"]
     assert [b["type"] for b in tr] == ["tool_result", "tool_result", "text"]
-    assert tr[1]["tool_use_id"] == remapped and tr[1]["content"] == "B"
+    assert tr[1]["tool_use_id"] == remapped and tr[1]["content"] == [{"type": "text", "text": "B"}]
+
+
+def test_tool_results_keep_images():
+    img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    tool = {"role": "tool", "tool_call_id": "call_a", "content": [{"type": "text", "text": "shot"}, img]}
+    want = [{"type": "text", "text": "shot"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]
+    assert c.tool_results([tool]) == {"call_a": want}
+    asst = {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "call_a", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}]}
+    msgs, _ = c.history_to_anthropic([{"role": "user", "content": "go"}, asst, tool])
+    assert msgs[-1]["content"][0]["content"] == want
+    # an image change is a different history
+    other = {**tool, "content": [{"type": "text", "text": "shot"},
+                                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBBB"}}]}
+    assert c.canon_message(tool) != c.canon_message(other)
 
 
 # Captured from the pinned CLI (2.1.346): a native turn with two parallel MCP tool calls and their results.
@@ -162,7 +200,7 @@ def test_usage_reports_cache_and_thinking_tokens():
     u = c.usage_of({"input_tokens": 2, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 100,
                     "output_tokens": 50, "output_tokens_details": {"thinking_tokens": 30}})
     assert u["prompt_tokens"] == 1002 and u["total_tokens"] == 1052
-    assert u["prompt_tokens_details"] == {"cached_tokens": 900}
+    assert u["prompt_tokens_details"] == {"cached_tokens": 900, "cache_write_tokens": 100}
     assert u["cache_read_input_tokens"] == 900 and u["cache_creation_input_tokens"] == 100
     assert u["completion_tokens_details"] == {"reasoning_tokens": 30}
 

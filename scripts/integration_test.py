@@ -5,9 +5,10 @@
 
 Runs: two-step terminal exchange (streaming + non-streaming), two parallel tool calls in one turn,
 stream-abort-then-retry idempotency, replay of history this instance never saw, a 40 KB system prompt,
-PDF rejection, and auth/models/usage endpoints. Exits non-zero on any failure.
+a PDF upload, and auth/models/usage endpoints. Exits non-zero on any failure.
 """
 import argparse
+import base64
 import json
 import sys
 import time
@@ -27,6 +28,24 @@ STEP1 = ("Two steps. Step 1: run `date` with the terminal tool. Step 2, after yo
 TOOLCALL_TEXT = ("```tool_calls", '"tool_calls"', '"arguments"', "<function", "<tool_use")
 
 failures: list[str] = []
+
+
+def tiny_pdf(text: str) -> str:
+    """A one-page PDF showing `text`, as a data: URL."""
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 100] /Contents 4 0 R "
+            "/Resources << /Font << /F1 5 0 R >> >> >>", "",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    stream = f"BT /F1 18 Tf 20 50 Td ({text}) Tj ET"
+    objs[3] = f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream"
+    out, offsets = "%PDF-1.4\n", []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{o}\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n" + "".join(f"{o:010d} 00000 n \n" for o in offsets)
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    return "data:application/pdf;base64," + base64.b64encode(out.encode()).decode()
 
 
 def check(cond: bool, msg: str) -> None:
@@ -182,11 +201,15 @@ def big_system(c: Client) -> None:
 
 
 def misc(c: Client) -> None:
-    print("\n[endpoints, errors]")
+    print("\n[files, endpoints, errors]")
+    r = c.chat([{"role": "user", "content": [
+        {"type": "file", "file": {"filename": "note.pdf", "file_data": tiny_pdf("The code is MANGO-7")}},
+        {"type": "text", "text": "What code is in the PDF? Reply with the code only."}]}], tools=())
+    check(r["status"] == 200 and "MANGO-7" in (r.get("content") or ""), f"PDF upload read ({r.get('content')!r})")
     t = time.time()
     r = c.chat([{"role": "user", "content": [{"type": "text", "text": "summarize"},
-                                              {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0="}}]}])
-    check(r["status"] == 400 and time.time() - t < 2, f"PDF rejected fast with 400 (got {r['status']})")
+                                              {"type": "file", "file": {"file_id": "file-123"}}]}])
+    check(r["status"] == 400 and time.time() - t < 2, f"file_id part rejected fast with 400 (got {r['status']})")
     try:
         c.req("GET", "/models", key="wrong")
         check(False, "bad API key rejected")

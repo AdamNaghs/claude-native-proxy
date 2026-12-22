@@ -157,12 +157,13 @@ class Session:
         self.history_canon: list[Any] = []
         self.pending: dict[str, tuple[str, dict[str, Any]]] = {}  # tool_use id -> (client name, input)
         self._waiters: list[_Waiter] = []
-        self._ready: list[tuple[str, str, str]] = []  # (name, key, text) results the CLI hasn't asked for yet
+        self._ready: list[tuple[str, str, list[dict[str, Any]]]] = []  # (name, key, blocks) not yet asked for
         self.suspended_at = 0.0
         self.broken = False  # its in-process MCP connection died under a waiting tool call
 
     # --- tool handler side (called by the CLI through the in-process MCP server) ---
-    async def on_tool_call(self, sdk_name: str, args: dict[str, Any], tool_use_id: str | None) -> str:
+    async def on_tool_call(self, sdk_name: str, args: dict[str, Any],
+                           tool_use_id: str | None) -> list[dict[str, Any]]:
         # The CLI sends the tool_use id in request meta; name+args is only a fallback if that ever disappears.
         # The CLI runs parallel calls one at a time, so results usually arrive before later handlers do.
         name = cv.client_tool_name(sdk_name)
@@ -183,16 +184,16 @@ class Session:
             raise
 
     # --- client side (next HTTP request carries the results) ---
-    def resolve(self, results: dict[str, str]) -> None:
+    def resolve(self, results: dict[str, list[dict[str, Any]]]) -> None:
         for tid, (name, args) in self.pending.items():
-            text, akey = results[tid], cv.canon_args(name, args)
+            blocks, akey = results[tid], cv.canon_args(name, args)
             w = next((w for w in self._waiters if w.key in (tid, akey)), None)
             if w:
                 self._waiters.remove(w)
                 if not w.fut.done():
-                    w.fut.set_result(text)
+                    w.fut.set_result(blocks)
             else:
-                self._ready.append((name, tid, text))
+                self._ready.append((name, tid, blocks))
         self.pending = {}
 
     async def close(self) -> None:
@@ -212,9 +213,26 @@ class Session:
 
 # ---------------- SDK wiring ----------------
 
+def mcp_content(blocks: list[dict[str, Any]]) -> list[Any]:
+    """Client tool-result blocks -> MCP result content (text and inline images)."""
+    from mcp.types import ImageContent, TextContent
+    out: list[Any] = []
+    for b in blocks:
+        src = b.get("source") or {}
+        if b["type"] == "text":
+            out.append(TextContent(type="text", text=b["text"]))
+        elif b["type"] == "image" and src.get("type") == "base64":
+            out.append(ImageContent(type="image", data=src["data"], mime_type=src["media_type"]))
+        else:
+            # shortcut: MCP results carry text and inline images only, so URL images and PDFs in a tool result are
+            #   named, not shown, until the next replay. Upgrade: send them as a queued user message instead.
+            out.append(TextContent(type="text", text=f"[{b['type']} not shown: {src.get('url') or src.get('media_type')}]"))
+    return out or [TextContent(type="text", text="(empty)")]
+
+
 def build_mcp_server(session: Session) -> Any:
     from mcp.server import Server
-    from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
+    from mcp.types import CallToolResult, ListToolsResult, Tool
 
     wire = [Tool(name=t["name"], description=t["description"], inputSchema=t["input_schema"],
                  _meta={"anthropic/maxResultSizeChars": MAX_RESULT_CHARS}) for t in session.tools]
@@ -226,8 +244,8 @@ def build_mcp_server(session: Session) -> Any:
         # No schema validation here: the client gets exactly what Claude produced (OpenAI semantics).
         meta = getattr(ctx, "meta", None) or {}
         tid = meta.get("claudecode/toolUseId") if isinstance(meta, dict) else None
-        text = await session.on_tool_call(cv.sdk_tool_name(params.name), params.arguments or {}, tid)
-        return CallToolResult(content=[TextContent(type="text", text=text or "(empty)")])
+        blocks = await session.on_tool_call(cv.sdk_tool_name(params.name), params.arguments or {}, tid)
+        return CallToolResult(content=mcp_content(blocks))
 
     return Server(cv.MCP_SERVER, on_list_tools=on_list_tools, on_call_tool=on_call_tool)
 
@@ -294,6 +312,10 @@ def build_options(session: Session, settings: Settings, history: list[dict[str, 
 
 def user_message(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "user", "message": {"role": "user", "content": blocks}, "parent_tool_use_id": None}
+
+
+async def _once(blocks: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
+    yield user_message(blocks)
 
 
 # ---------------- turn runner ----------------
@@ -558,7 +580,8 @@ class Engine:
             tools = []
         history, tail = cv.split_tail(msgs)
         tail_is_tools = tail[0]["role"] == "tool"
-        tail_blocks = [] if tail_is_tools else cv.content_blocks(tail[0].get("content"))
+        # user content in the tail: the new message, or what a client added after tool results
+        tail_blocks = [b for m in tail if m["role"] == "user" for b in cv.content_blocks(m.get("content"))]
         if not tail_is_tools and not tail_blocks:
             raise cv.bad_request("the last user message is empty")
         tools_fp = cv.fingerprint(tools)
@@ -600,15 +623,12 @@ class Engine:
                 sess.state = "running"
                 # Replay ending in tool results: the results must be in the transcript (sent after resume,
                 # the CLI marks the call interrupted), and a turn needs a user message to start it.
-                transcript = history + tail if tail_is_tools else history
-                blocks = [{"type": "text", "text": RESUME_PROMPT}] if tail_is_tools else tail_blocks
+                transcript = history + [m for m in tail if m["role"] == "tool"] if tail_is_tools else history
+                blocks = [{"type": "text", "text": RESUME_PROMPT}, *tail_blocks] if tail_is_tools else tail_blocks
                 sess.client = self.make_client(build_options(sess, st, transcript, tail_is_tools))
                 await sess.client.connect()
                 sess.msgs = sess.client.receive_messages().__aiter__()
-
-                async def one() -> AsyncIterator[dict[str, Any]]:
-                    yield user_message(blocks)
-                await sess.client.query(one())
+                await sess.client.query(_once(blocks))
             return sess, start_new
 
         fallback = None
@@ -621,6 +641,10 @@ class Engine:
             resumed = session
 
             async def start() -> None:
+                if tail_blocks:
+                    # Queued before the results go back, so the CLI delivers it in this same turn, the way
+                    # Claude Code surfaces a message typed mid-turn (text and images both arrive).
+                    await resumed.client.query(_once(tail_blocks))
                 resumed.resolve(results)
         else:
             session, start = new_session()

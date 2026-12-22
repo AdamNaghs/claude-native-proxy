@@ -61,4 +61,4 @@ def test_quota_error_before_first_token_is_429(client, monkeypatch):
 def test_bad_request_is_400(client):
     r = client.post("/v1/chat/completions", headers=H, json={"model": "claude-opus-5-5", "messages": [
         {"role": "user", "content": [{"type": "file", "file": {}}]}]})
-    assert r.status_code == 400 and "extracted text" in r.json()["error"]["message"]
+    assert r.status_code == 400 and "PDF" in r.json()["error"]["message"]

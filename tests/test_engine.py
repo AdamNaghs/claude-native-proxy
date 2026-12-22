@@ -49,7 +49,8 @@ class FakeClient:
     async def query(self, it):
         async for m in it:
             self.queries.append(m)
-        asyncio.ensure_future(self.play())
+        if len(self.queries) == 1:  # later queries arrive mid-turn: the real CLI queues them into the turn
+            asyncio.ensure_future(self.play())
 
     async def play(self):
         while self.script:
@@ -156,9 +157,53 @@ async def test_parallel_tool_calls_suspend_and_resume(make_engine):
     evs2 = await finished(await e.submit(req(msgs), "r2"))
     assert "".join(x.get("text", "") for x in evs2) == "all done"
     assert len(FakeClient.instances) == 1  # same process resumed, no replay
-    assert FakeClient.instances[0].handler_results == ["cal", "Sun"]
+    assert FakeClient.instances[0].handler_results == [[{"type": "text", "text": "cal"}],
+                                                       [{"type": "text", "text": "Sun"}]]
     await asyncio.sleep(0.05)
     assert FakeClient.instances[0].disconnected and not e.suspended
+
+
+async def test_user_message_after_tool_results_is_queued_into_the_resumed_turn(make_engine):
+    # LibreChat loads a skill as a tool result plus a user message; Pi sends tool images and steering that way
+    e = make_engine([[("tools", [("toolu_a", {"command": "x"})]), ("text", "used it")]])
+    user = {"role": "user", "content": "go"}
+    evs = await finished(await e.submit(req([user]), "r1"))
+    img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    msgs = [user, assistant_from(evs), {"role": "tool", "tool_call_id": "toolu_a", "content": "loaded"},
+            {"role": "user", "content": [{"type": "text", "text": "SKILL BODY"}, img]}]
+    evs2 = await finished(await e.submit(req(msgs), "r2"))
+    assert "".join(x.get("text", "") for x in evs2) == "used it"
+    fc = FakeClient.instances[0]
+    assert len(FakeClient.instances) == 1  # resumed, no replay
+    assert fc.queries[1]["message"]["content"] == [
+        {"type": "text", "text": "SKILL BODY"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]
+    assert fc.handler_results == [[{"type": "text", "text": "loaded"}]]
+
+
+async def test_replay_of_tool_results_plus_user_message(make_engine):
+    e = make_engine([[("text", "fine")]])
+    msgs = [{"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "toolu_x", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "toolu_x", "content": "r"},
+            {"role": "user", "content": "now say hi"}]
+    evs = await finished(await e.submit(req(msgs), "r"))
+    assert evs[-1]["finish_reason"] == "stop"
+    fc = FakeClient.instances[0]
+    assert fc.opts.history == msgs[:3] and fc.opts.thinking_off
+    assert fc.queries[0]["message"]["content"] == [{"type": "text", "text": eng.RESUME_PROMPT},
+                                                   {"type": "text", "text": "now say hi"}]
+
+
+def test_mcp_content_carries_text_and_inline_images():
+    out = eng.mcp_content([{"type": "text", "text": "a"},
+                           {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                           {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}}])
+    assert [o.model_dump(by_alias=True, exclude_none=True) for o in out] == [
+        {"type": "text", "text": "a"}, {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+        {"type": "text", "text": "[image not shown: https://x/y.png]"}]
+    assert eng.mcp_content([])[0].text == "(empty)"
 
 
 async def test_edited_history_discards_and_replays(make_engine):
@@ -259,7 +304,7 @@ async def test_unknown_model_and_bad_parts(make_engine):
     assert ex.value.status == 404
     with pytest.raises(eng.cv.ProxyError) as ex:
         await e.submit({"model": "m", "messages": [{"role": "user", "content": [
-            {"type": "file", "file": {"file_data": "data:application/pdf;base64,AAA"}}]}]}, "r")
+            {"type": "file", "file": {"file_id": "file-123"}}]}]}, "r")
     assert ex.value.status == 400
 
 
