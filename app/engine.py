@@ -278,8 +278,12 @@ def build_options(session: Session, settings: Settings, history: list[dict[str, 
         opts["thinking"] = {"type": "disabled"}
     else:
         opts["thinking"] = {"type": "adaptive", "display": "summarized"}  # summaries stream as reasoning_content
-    if session.effort and session.effort != "none":
-        opts["effort"] = session.effort
+    if session.effort:
+        # "none": models with always-on thinking (Opus/Sonnet 5.6) can't disable it and the CLI drops
+        # "disabled", so also ask for the lowest effort.
+        level = "low" if session.effort == "none" else session.effort
+        opts["effort"] = level
+        opts["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = level  # an inherited value would override --effort
     if history:
         msgs, _ = cv.history_to_anthropic(history)
         entries = cv.transcript_entries(msgs, session.id, opts["cwd"], session.model, __cli_version__)

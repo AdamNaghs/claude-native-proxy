@@ -49,7 +49,7 @@ docker run -d --name claude-native --env-file claude-native.env -p 8000:8000 cla
 ```bash
 curl http://localhost:8000/v1/chat/completions \
   -H "Authorization: Bearer $API_KEY" -H "Content-Type: application/json" \
-  -d '{"model": "claude-sonnet-5-5", "messages": [{"role": "user", "content": "Hello"}]}'
+  -d '{"model": "claude-sonnet-5-6", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
 ### Without Docker
@@ -156,9 +156,11 @@ Everything except `/health` requires `Authorization: Bearer $API_KEY`.
 - **Effort / thinking level.** Any of these sets Claude Code's effort for the turn:
   `reasoning_effort` (OpenAI), `reasoning.effort` (OpenRouter style), `output_config.effort`, or an
   Anthropic `thinking` object (what LiteLLM forwards from `/v1/messages`). Levels: `low`, `medium`,
-  `high`, `xhigh`, `max`. `none`, `minimal` or `thinking: {"type": "disabled"}` turn thinking off.
-  A `thinking.budget_tokens` value maps to a level: ≤1024 low, ≤2048 medium, ≤16384 high, more is
-  max. Without any of these, Claude Code's default applies. Unknown levels get a 400.
+  `high`, `xhigh`, `max`. `none`, `minimal` or `thinking: {"type": "disabled"}` ask for thinking off
+  at `low` effort; models with always-on thinking (Opus and Sonnet 5.6) can't turn it off, so they
+  think at `low`. A `thinking.budget_tokens` value maps to a level: ≤1024 low, ≤2048 medium, ≤16384
+  high, more is max. Without any of these, Claude Code's default applies (or `CLAUDE_CODE_EFFORT_LEVEL`
+  if set in the container's environment). Unknown levels get a 400.
 - **Thinking text.** Thinking is adaptive with summaries, streamed as `reasoning_content` deltas (and
   `message.reasoning_content` when not streaming). LiteLLM turns these into thinking blocks on
   `/v1/messages`. Clients that don't know the field ignore it.
@@ -191,8 +193,8 @@ settings files are all off.
 | `API_KEY` | required | Bearer key clients must send |
 | `CLAUDE_CODE_OAUTH_TOKEN` | required in Docker | from `claude setup-token`; one per subscription/instance |
 | `PORT` | `8000` | |
-| `MODELS` | `claude-fable-5-2,claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5` | allowed model ids |
-| `DEFAULT_MODEL` | `claude-sonnet-5-5` | used when a request has no `model` |
+| `MODELS` | `claude-fable-5-2,claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5,claude-opus-5-5,claude-sonnet-5-5` | allowed model ids |
+| `DEFAULT_MODEL` | `claude-sonnet-5-6` | used when a request has no `model` |
 | `REQUEST_TIMEOUT_SECONDS` | `600` | hard cap per request |
 | `IDLE_TIMEOUT_SECONDS` | `120` | no output from Claude for this long → 504 |
 | `PENDING_TTL_SECONDS` | `600` | how long a suspended session waits for tool results |
@@ -231,13 +233,13 @@ Point a `custom_openai/` model at each instance and use your usual priority/fall
 model_list:
   - model_name: claude-opus
     litellm_params:
-      model: custom_openai/claude-opus-5-5
+      model: custom_openai/claude-opus-5-6
       api_base: http://claude-native:8000/v1
       api_key: os.environ/CLAUDE_NATIVE_API_KEY
       allowed_openai_params: ["reasoning_effort", "thinking"]
   - model_name: claude-opus
     litellm_params:
-      model: custom_openai/claude-opus-5-5
+      model: custom_openai/claude-opus-5-6
       api_base: http://claude-native-2:8000/v1
       api_key: os.environ/CLAUDE_NATIVE_API_KEY
       allowed_openai_params: ["reasoning_effort", "thinking"]
@@ -254,7 +256,7 @@ When migrating from another OpenAI-compatible Claude wrapper, usually only `api_
 ```bash
 pip install -e ".[test]"
 pytest                      # unit tests: conversion, tool mapping, SSE, engine/registry with a fake CLI, HTTP
-python scripts/integration_test.py --base-url http://localhost:8000/v1 --api-key "$API_KEY" --model claude-sonnet-5-5
+python scripts/integration_test.py --base-url http://localhost:8000/v1 --api-key "$API_KEY" --model claude-sonnet-5-6
 python scripts/stress_resume.py http://localhost:8000/v1 "$API_KEY" 16   # 16 concurrent suspend/resume cycles
 ```
 

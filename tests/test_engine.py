@@ -296,12 +296,13 @@ async def test_thinking_streams_once_as_reasoning_and_effort_reaches_session(mak
 @pytest.mark.parametrize("effort,thinking_off,want_thinking,want_effort", [
     (None, False, {"type": "adaptive", "display": "summarized"}, None),
     ("high", False, {"type": "adaptive", "display": "summarized"}, "high"),
-    ("none", False, {"type": "disabled"}, None),
+    ("none", False, {"type": "disabled"}, "low"),
     ("low", True, {"type": "disabled"}, "low")])
 async def test_build_options_thinking_and_effort(effort, thinking_off, want_thinking, want_effort):
     s = eng.Session("m", "sys", [], "fp", effort)
     try:
         o = eng.build_options(s, Settings(), [], thinking_off)
         assert o.thinking == want_thinking and o.effort == want_effort
+        assert o.env.get("CLAUDE_CODE_EFFORT_LEVEL") == want_effort
     finally:
         await s.close()

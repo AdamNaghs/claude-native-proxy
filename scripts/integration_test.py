@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live integration test against a running instance (stdlib only).
 
-    python scripts/integration_test.py --base-url http://claude-native:8000/v1 --api-key $API_KEY [--model claude-sonnet-5-5]
+    python scripts/integration_test.py --base-url http://claude-native:8000/v1 --api-key $API_KEY [--model claude-sonnet-5-6]
 
 Runs: two-step terminal exchange (streaming + non-streaming), two parallel tool calls in one turn,
 stream-abort-then-retry idempotency, replay of history this instance never saw, a 40 KB system prompt,
@@ -201,7 +201,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://localhost:8000/v1")
     ap.add_argument("--api-key", required=True)
-    ap.add_argument("--model", default="claude-sonnet-5-5")
+    ap.add_argument("--model", default="claude-sonnet-5-6")
     ap.add_argument("--only", nargs="*", help="subset: two_step parallel retry replay big misc")
     a = ap.parse_args()
     c = Client(a.base_url, a.api_key, a.model)

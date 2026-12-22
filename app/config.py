@@ -12,9 +12,9 @@ class Settings:
     port: int = field(default_factory=lambda: _int("PORT", 8000))
     models: tuple[str, ...] = field(default_factory=lambda: tuple(
         m.strip() for m in os.environ.get(
-            "MODELS", "claude-fable-5-2,claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5").split(",")
+            "MODELS", "claude-fable-5-2,claude-opus-5-6,claude-sonnet-5-6,claude-haiku-5-5,claude-opus-5-5,claude-sonnet-5-5").split(",")
         if m.strip()))
-    default_model: str = field(default_factory=lambda: os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5"))
+    default_model: str = field(default_factory=lambda: os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-6"))
     request_timeout: int = field(default_factory=lambda: _int("REQUEST_TIMEOUT_SECONDS", 600))
     idle_timeout: int = field(default_factory=lambda: _int("IDLE_TIMEOUT_SECONDS", 120))
     pending_ttl: int = field(default_factory=lambda: _int("PENDING_TTL_SECONDS", 600))
